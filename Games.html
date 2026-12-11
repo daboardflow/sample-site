@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0e1430">
+<title>Seam Pong</title>
+<style>
+  :root { --bg:#0e1430; --fg:#eef2ff; --accent:#5eead4; --dim:#8b93b8; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; background:var(--bg); color:var(--fg);
+    font-family:system-ui,-apple-system,sans-serif; overflow:hidden;
+    touch-action:none; -webkit-user-select:none; user-select:none; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #lobby { position:fixed; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:18px; padding:24px; text-align:center; }
+  #lobby h1 { font-size:34px; letter-spacing:1px; }
+  #lobby p { color:var(--dim); max-width:320px; line-height:1.4; }
+  button { font:inherit; font-size:18px; padding:14px 28px; border-radius:12px; border:0;
+    background:var(--accent); color:#06231f; font-weight:700; min-width:200px; }
+  button.secondary { background:transparent; color:var(--fg); border:2px solid var(--dim); }
+  input { font:inherit; font-size:28px; width:200px; text-align:center; letter-spacing:8px;
+    text-transform:uppercase; padding:10px; border-radius:12px; border:2px solid var(--dim);
+    background:transparent; color:var(--fg); }
+  #code { font-size:64px; font-weight:800; letter-spacing:10px; color:var(--accent); }
+  #status { color:var(--dim); min-height:1.4em; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="lobby">
+  <h1>Seam Pong</h1>
+  <p>Two phones, one court. Lay them flat with their <b>top edges touching</b>, then play from your own end.</p>
+
+  <div id="choose" style="display:flex;flex-direction:column;gap:12px;align-items:center">
+    <button id="hostBtn">Host a game</button>
+    <input id="codeInput" maxlength="4" placeholder="CODE" autocomplete="off">
+    <button id="joinBtn" class="secondary">Join</button>
+  </div>
+
+  <div id="hosting" class="hidden" style="display:flex;flex-direction:column;gap:8px;align-items:center">
+    <p>Room code</p>
+    <div id="code">····</div>
+    <p>Type this on the other phone.</p>
+  </div>
+
+  <div id="status"></div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+(() => {
+  // ---------- Config ----------
+  const PREFIX = "seampong-v1-";        // keeps our IDs from colliding with other PeerJS apps
+  const BALL_R = 0.035;                 // all sizes in "screen widths" (world x runs 0..1)
+  const PAD_W = 0.28, PAD_T = 0.035, PAD_INSET = 0.12;
+  const START_SPEED = 0.9, SPEED_UP = 1.06, MAX_SPEED = 2.6;
+  const SEND_HZ = 30;
+
+  // ---------- DOM ----------
+  const $ = id => document.getElementById(id);
+  const canvas = $("c"), ctx = canvas.getContext("2d");
+  const lobby = $("lobby"), statusEl = $("status");
+  const setStatus = t => statusEl.textContent = t;
+
+  // ---------- Screen ----------
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = window.devicePixelRatio || 1;
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    myAspect = H / W;
+    if (role === "guest" && conn && conn.open) conn.send({ t: "aspect", a: myAspect });
+  }
+  let myAspect = 1;
+
+  // ---------- State ----------
+  // World: x in [0,1]. Host's half is y in [0, hostH] (y=0 = host's own end, y=hostH = seam).
+  // Guest's half is y in [hostH, hostH+guestH]. Guest's screen is rotated 180 degrees,
+  // which is what you get physically when two phones lie top-edge to top-edge.
+  let role = null, peer = null, conn = null;
+  let hostH = 1.8, guestH = 1.8;
+  const s = { bx: .5, by: 1, vx: 0, vy: 0, hp: .5, gp: .5, hs: 0, gs: 0, pause: 1.2, running: false };
+  let lastRecv = 0;           // guest: time we got the last state (for extrapolation)
+  let myPaddle = 0.5;         // where my finger wants my paddle (world x)
+
+  // ---------- Networking ----------
+  function randomCode() {
+    const A = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // no I/O to avoid confusion
+    return Array.from({ length: 4 }, () => A[Math.floor(Math.random() * A.length)]).join("");
+  }
+
+  function host() {
+    role = "host";
+    $("choose").classList.add("hidden");
+    $("hosting").classList.remove("hidden");
+    setStatus("Connecting to signaling server…");
+    const code = randomCode();
+    peer = new Peer(PREFIX + code);
+    peer.on("open", () => { $("code").textContent = code; setStatus("Waiting for the other phone…"); });
+    peer.on("error", e => {
+      if (e.type === "unavailable-id") { peer.destroy(); host(); return; } // code taken, try another
+      setStatus("Error: " + e.type);
+    });
+    peer.on("connection", c => {
+      if (conn && conn.open) { c.close(); return; } // only one guest
+      conn = c; wire();
+    });
+  }
+
+  function join() {
+    const code = $("codeInput").value.trim().toUpperCase();
+    if (code.length !== 4) { setStatus("Enter the 4-letter code."); return; }
+    role = "guest";
+    setStatus("Connecting…");
+    peer = new Peer();
+    peer.on("open", () => { conn = peer.connect(PREFIX + code); wire(); });
+    peer.on("error", e => setStatus(e.type === "peer-unavailable" ? "No game with that code." : "Error: " + e.type));
+  }
+
+  function wire() {
+    conn.on("open", () => {
+      setStatus("");
+      if (role === "guest") conn.send({ t: "aspect", a: myAspect });
+      startGame();
+    });
+    conn.on("data", onData);
+    conn.on("close", () => {
+      s.running = false; lobby.classList.remove("hidden");
+      $("choose").classList.remove("hidden"); $("hosting").classList.add("hidden");
+      setStatus("Other phone disconnected.");
+      conn = null; if (peer) { peer.destroy(); peer = null; }
+    });
+  }
+
+  function onData(m) {
+    if (role === "host") {
+      if (m.t === "aspect") guestH = m.a;
+      else if (m.t === "pad") s.gp = m.x;
+    } else if (m.t === "state") {
+      Object.assign(s, m.s); hostH = m.hH; guestH = m.gH; lastRecv = performance.now();
+    }
+  }
+
+  // ---------- Game ----------
+  function startGame() {
+    lobby.classList.add("hidden");
+    hostH = role === "host" ? myAspect : hostH;
+    s.running = true;
+    if (role === "host") serve(Math.random() < .5 ? 1 : -1);
+    try { navigator.wakeLock && navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+
+  function serve(dir) {             // dir: +1 toward guest, -1 toward host
+    s.bx = .5; s.by = hostH;        // start on the seam
+    const ang = (Math.random() - .5) * 0.9;
+    s.vx = Math.sin(ang) * START_SPEED;
+    s.vy = Math.cos(ang) * START_SPEED * dir;
+    s.pause = 1.0;
+  }
+
+  function hitPaddle(padX, padY, facingUp) {
+    const withinX = Math.abs(s.bx - padX) < PAD_W / 2 + BALL_R;
+    const withinY = Math.abs(s.by - padY) < PAD_T / 2 + BALL_R;
+    const approaching = facingUp ? s.vy < 0 : s.vy > 0;
+    if (!(withinX && withinY && approaching)) return;
+    const speed = Math.min(Math.hypot(s.vx, s.vy) * SPEED_UP, MAX_SPEED);
+    const off = (s.bx - padX) / (PAD_W / 2);          // -1..1 across the paddle
+    const ang = off * 1.0;                             // up to ~57 degrees
+    s.vx = Math.sin(ang) * speed;
+    s.vy = Math.cos(ang) * speed * (facingUp ? 1 : -1);
+    s.by = padY + (facingUp ? 1 : -1) * (PAD_T / 2 + BALL_R);
+  }
+
+  function step(dt) {               // host only: authoritative physics
+    s.hp = myPaddle;
+    if (s.pause > 0) { s.pause -= dt; return; }
+    s.bx += s.vx * dt; s.by += s.vy * dt;
+    if (s.bx < BALL_R) { s.bx = BALL_R; s.vx = Math.abs(s.vx); }
+    if (s.bx > 1 - BALL_R) { s.bx = 1 - BALL_R; s.vx = -Math.abs(s.vx); }
+    const total = hostH + guestH;
+    hitPaddle(s.hp, PAD_INSET, true);
+    hitPaddle(s.gp, total - PAD_INSET, false);
+    if (s.by < -BALL_R) { s.gs++; serve(-1); }          // ball left host's end: guest scores
+    if (s.by > total + BALL_R) { s.hs++; serve(1); }    // ball left guest's end: host scores
+  }
+
+  // ---------- Input ----------
+  function setFinger(clientX) {
+    const local = Math.min(Math.max(clientX / W, PAD_W / 2), 1 - PAD_W / 2);
+    myPaddle = role === "guest" ? 1 - local : local;  // guest screen is mirrored
+  }
+  canvas.addEventListener("pointerdown", e => setFinger(e.clientX));
+  canvas.addEventListener("pointermove", e => { if (e.buttons || e.pointerType === "touch") setFinger(e.clientX); });
+
+  // ---------- Rendering ----------
+  // Convert world coords to this screen's pixels.
+  function toScreen(wx, wy) {
+    if (role === "host") return [wx * W, H - wy * W];
+    return [(1 - wx) * W, (wy - hostH) * W];
+  }
+
+  function draw() {
+    ctx.fillStyle = "#0e1430"; ctx.fillRect(0, 0, W, H);
+    if (!s.running) return;
+
+    // seam edge glow (top of each screen) + center hint
+    ctx.fillStyle = "rgba(94,234,212,.25)"; ctx.fillRect(0, 0, W, 3);
+
+    // ball (guest extrapolates between host updates)
+    let bx = s.bx, by = s.by;
+    if (role === "guest" && s.pause <= 0) {
+      const dt = Math.min((performance.now() - lastRecv) / 1000, 0.1);
+      bx += s.vx * dt; by += s.vy * dt;
+    }
+    const [px, py] = toScreen(bx, by);
+    ctx.fillStyle = "#eef2ff";
+    ctx.beginPath(); ctx.arc(px, py, BALL_R * W, 0, Math.PI * 2); ctx.fill();
+
+    // paddles (only the one on this screen is visible; the other is off-screen anyway)
+    const total = hostH + guestH;
+    const myPadX = myPaddle;
+    const myPadY = role === "host" ? PAD_INSET : total - PAD_INSET;
+    const theirPadX = role === "host" ? s.gp : s.hp;
+    const theirPadY = role === "host" ? total - PAD_INSET : PAD_INSET;
+    drawPaddle(theirPadX, theirPadY, "#8b93b8");
+    drawPaddle(myPadX, myPadY, "#5eead4");
+
+    // score, read from my end
+    const me = role === "host" ? s.hs : s.gs, them = role === "host" ? s.gs : s.hs;
+    ctx.fillStyle = "rgba(238,242,255,.35)";
+    ctx.font = `700 ${Math.round(W * .12)}px system-ui`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(`${me} : ${them}`, W / 2, H * .5);
+  }
+
+  function drawPaddle(x, y, color) {
+    const [cx, cy] = toScreen(x, y);
+    const w = PAD_W * W, h = PAD_T * W;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(cx - w / 2, cy - h / 2, w, h, h / 2) : ctx.rect(cx - w / 2, cy - h / 2, w, h);
+    ctx.fill();
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now(), sendAcc = 0, lastSentPad = -1;
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 0.05); last = now;
+    if (s.running && conn && conn.open) {
+      sendAcc += dt;
+      if (role === "host") {
+        step(dt);
+        if (sendAcc >= 1 / SEND_HZ) { sendAcc = 0; conn.send({ t: "state", s, hH: hostH, gH: guestH }); }
+      } else if (sendAcc >= 1 / SEND_HZ && myPaddle !== lastSentPad) {
+        sendAcc = 0; lastSentPad = myPaddle; conn.send({ t: "pad", x: myPaddle });
+      }
+    }
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Boot ----------
+  $("hostBtn").onclick = host;
+  $("joinBtn").onclick = join;
+  $("codeInput").addEventListener("keydown", e => { if (e.key === "Enter") join(); });
+  window.addEventListener("resize", resize);
+  resize();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
